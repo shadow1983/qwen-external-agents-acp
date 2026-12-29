@@ -140,4 +140,4 @@ Delegate to `claude-fable` (Claude Code) or `codex-astra` (Codex), or to the bui
 
 ## License
 
-MIT
+MIT — Copyright (c) 2026 shadow1983 (vroves.com). Use, distribution and modification must retain the copyright notice; see LICENSE.
