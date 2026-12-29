@@ -4,21 +4,23 @@
 Usage: ssh_agent_proxy.py <claude|codex> [agent args...]
 
 - claude: unlocks the remote login keychain (password from this Mac's keychain
-  item QWEN_AGENT_KEYCHAIN_SERVICE / QWEN_AGENT_KEYCHAIN_ACCOUNT or a 0600 file,
-  sent over stdin, never argv) so Claude Code's OAuth credentials are readable,
+  item QWEN_AGENT_KEYCHAIN_SERVICE / QWEN_AGENT_KEYCHAIN_ACCOUNT, sent over
+  stdin) so Claude Code's OAuth credentials are readable,
   then runs claude-agent-acp with optional ANTHROPIC_MODEL.
 - codex: runs the codex CLI `app-server --stdio` (model from the remote
   ~/.codex/config.toml).
 Local JSON-RPC "cwd" values are mapped to an existing directory on the remote
-host (same path, $HOME remap, or configured QWEN_AGENT_CWD_MAP rules, else a
-scratch directory on the remote host).
+host using an explicit QWEN_AGENT_CWD_MAP rule, the same path, or a $HOME
+remap. A missing or inaccessible project stops the proxy.
 
 Configuration is read from environment variables (see config/agent_proxy.env.example).
 """
 import json
 import os
+import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -30,11 +32,8 @@ def env(name, default=""):
 
 HOST = env("QWEN_AGENT_SSH_HOST", "agent-remote")
 REMOTE_HOME = env("QWEN_AGENT_REMOTE_HOME")
-REMOTE_SCRATCH = env("QWEN_AGENT_REMOTE_SCRATCH", "/tmp/qwen-agent-cwd")
 KEYCHAIN_SERVICE = env("QWEN_AGENT_KEYCHAIN_SERVICE", "qwen-acp-remote-password")
 KEYCHAIN_ACCOUNT = env("QWEN_AGENT_KEYCHAIN_ACCOUNT")
-PASSWORD_FILE = os.path.expanduser(
-    env("QWEN_AGENT_PASSWORD_FILE", "~/.qwen/bin/.remote_login_password"))
 CLAUDE_MODEL = env("QWEN_AGENT_CLAUDE_MODEL")
 CLAUDE_BIN = env("QWEN_AGENT_CLAUDE_BIN", "$HOME/.local/bin/claude")
 CLAUDE_ACP_BIN = env("QWEN_AGENT_CLAUDE_ACP_BIN", "/opt/homebrew/bin/claude-agent-acp")
@@ -44,16 +43,17 @@ CODEX_BIN = env("QWEN_AGENT_CODEX_BIN",
 # relative to the local and remote home directories, e.g.
 # "Downloads/projects=Downloads/projects,Documents/work=work".
 CWD_MAP = env("QWEN_AGENT_CWD_MAP")
-READY_TIMEOUT = 8.0
 
 SSH_OPTS = [
     "-T",
     "-o", "BatchMode=yes",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", "UpdateHostKeys=no",
     "-o", "ConnectTimeout=10",
     "-o", "ServerAliveInterval=15",
-    "-o", "ControlMaster=auto",
-    "-o", "ControlPath=/tmp/qwen-acp-%C",
-    "-o", "ControlPersist=60",
+    "-o", "ClearAllForwardings=yes",
+    "-o", "ForwardAgent=no",
+    "-o", "ForwardX11=no",
 ]
 
 # Qwen's ACP executor caps initialize + session/new at 10 s total; the adapter
@@ -107,20 +107,55 @@ def escape_security(s):
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def resolve_remote():
+def ssh_command():
+    if not re.fullmatch(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*", HOST):
+        fail("QWEN_AGENT_SSH_HOST must be an SSH alias or a [user@]hostname")
+
+    qwen_dir = os.path.expanduser("~/.qwen")
+    control_dir = os.path.join(qwen_dir, "ssh")
+    # OpenSSH appends a 40-character hash and a temporary suffix. Darwin
+    # limits Unix socket paths to 103 bytes.
+    if len(os.fsencode(control_dir)) <= 44 and not any(c in control_dir for c in "%$"):
+        try:
+            parent = os.lstat(qwen_dir)
+            if (stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.getuid()
+                    and not parent.st_mode & 0o022):
+                try:
+                    os.mkdir(control_dir, 0o700)
+                except FileExistsError:
+                    pass
+                control = os.lstat(control_dir)
+                if (stat.S_ISDIR(control.st_mode) and control.st_uid == os.getuid()
+                        and not control.st_mode & 0o077):
+                    return ["ssh"] + SSH_OPTS + [
+                        "-o", "ControlMaster=auto", "-S", os.path.join(control_dir, "%C"),
+                        "-o", "ControlPersist=60", HOST,
+                    ]
+        except OSError:
+            pass
+    return ["ssh"] + SSH_OPTS + ["-o", "ControlMaster=no", "-S", "none", HOST]
+
+
+def valid_path(path):
+    return path.startswith("/") and not any(c in path for c in "\0\n\r")
+
+
+def resolve_remote(ssh):
     """Resolve the remote home directory (and keychain account) over ssh when unset."""
     global REMOTE_HOME, KEYCHAIN_ACCOUNT
     if not REMOTE_HOME:
         try:
             r = subprocess.run(
-                ["ssh"] + SSH_OPTS + [HOST, 'printf "%s" "$HOME"'],
+                ssh + ['printf "%s" "$HOME"'],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
-            if r.returncode == 0 and r.stdout.strip():
-                REMOTE_HOME = r.stdout.strip()
-        except Exception:
+            if r.returncode == 0:
+                REMOTE_HOME = r.stdout
+        except (OSError, UnicodeError, subprocess.TimeoutExpired):
             pass
-        if not REMOTE_HOME:
+        if not valid_path(REMOTE_HOME):
             fail("cannot resolve $HOME over ssh host %s (set QWEN_AGENT_REMOTE_HOME)" % HOST)
+    elif not valid_path(REMOTE_HOME):
+        fail("QWEN_AGENT_REMOTE_HOME must be an absolute remote path")
     if not KEYCHAIN_ACCOUNT:
         KEYCHAIN_ACCOUNT = os.path.basename(REMOTE_HOME.rstrip("/"))
 
@@ -135,43 +170,47 @@ def remote_path(p):
 
 def cwd_candidates(local):
     cands = [local]
-    local_home = os.path.expanduser("~")
+    local_home = os.path.realpath(os.path.expanduser("~"))
     prefix_home = local_home.rstrip("/") + "/"
     if local.startswith(prefix_home):
         rest = local[len(prefix_home):]
-        cands.append(REMOTE_HOME.rstrip("/") + "/" + rest)
-        for pair in CWD_MAP.split(","):
-            if "=" not in pair:
-                continue
-            lrel, rrel = [p.strip().strip("/") for p in pair.split("=", 1)]
-            if lrel and rest.startswith(lrel + "/"):
-                cands.append(REMOTE_HOME.rstrip("/") + "/" + rrel + "/" + rest[len(lrel) + 1:])
-    seen = set()
-    out = []
-    for c in cands:
-        if c not in seen:
-            seen.add(c)
-            out.append(c)
-    return out
+        mapped = []
+        for pair in CWD_MAP.split(",") if CWD_MAP else []:
+            source, sep, target = pair.partition("=")
+            source, target = source.strip(), target.strip()
+            if (not sep or not source or any(
+                    p.startswith("/") or ".." in p.split("/") for p in (source, target))):
+                fail("QWEN_AGENT_CWD_MAP rules must use home-relative paths")
+            source, target = source.rstrip("/"), target.rstrip("/")
+            if rest == source or rest.startswith(source + "/"):
+                suffix = rest[len(source):].lstrip("/")
+                dest = os.path.join(REMOTE_HOME, target, suffix).rstrip("/") or "/"
+                mapped.append((len(source), dest))
+        if mapped:
+            return [max(mapped, key=lambda rule: rule[0])[1]]
+        cands.append(os.path.join(REMOTE_HOME, rest))
+    return list(dict.fromkeys(cands))
 
 
-def pick_remote_cwd(local):
+def pick_remote_cwd(local, ssh):
     cands = cwd_candidates(local)
-    # NOTE: $HOME is intentionally not a fallback - the agent must not work in
-    # the remote home; a dedicated scratch dir is used when no candidate exists.
     probe = (
-        "for d in " + " ".join(shlex.quote(c) for c in cands) + '; do '
-        '[ -d "$d" ] && { printf "%s" "$d"; exit 0; }; done; '
-        'mkdir -p ' + shlex.quote(REMOTE_SCRATCH) +
-        ' 2>/dev/null; printf "%s" ' + shlex.quote(REMOTE_SCRATCH)
+        'home=$(CDPATH= cd -P -- "$HOME" 2>/dev/null && pwd -P) || exit 1\n'
+        "for d in " + " ".join(shlex.quote(c) for c in cands) + '; do\n'
+        '  actual=$(CDPATH= cd -P -- "$d" 2>/dev/null && pwd -P) || continue\n'
+        '  if [ "$actual" != "$home" ] && [ "$actual" != / ]; then\n'
+        '    printf "%s" "$actual"; exit 0\n'
+        '  fi\n'
+        'done\n'
+        'exit 1'
     )
     try:
         r = subprocess.run(
-            ["ssh"] + SSH_OPTS + [HOST, probe],
+            ssh + [probe],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout.strip()
-    except Exception:
+        if r.returncode == 0 and valid_path(r.stdout):
+            return r.stdout
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         pass
     return None
 
@@ -181,42 +220,16 @@ def read_keychain_password():
         r = subprocess.run(
             ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
              "-a", KEYCHAIN_ACCOUNT, "-w"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
-        if r.returncode == 0 and r.stdout:
-            return r.stdout.rstrip("\n")
-    except Exception:
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        if r.returncode == 0:
+            pw = r.stdout.decode("utf-8")
+            if pw.endswith("\n"):
+                pw = pw[:-1]
+            if pw and not any(c in pw for c in "\0\n\r"):
+                return escape_security(pw)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         pass
-    try:
-        with open(PASSWORD_FILE, "r") as fh:
-            pw = fh.read().rstrip("\n")
-    except Exception:
-        pw = ""
-    if pw:
-        # Try to migrate the plaintext file into this Mac's keychain (the
-        # wrapper runs inside the GUI session where the keychain is unlocked).
-        try:
-            cmd = 'add-generic-password -U -a "%s" -s "%s" -w "%s"\n' % (
-                escape_security(KEYCHAIN_ACCOUNT),
-                escape_security(KEYCHAIN_SERVICE),
-                escape_security(pw))
-            subprocess.run(
-                ["/usr/bin/security", "-i"],
-                input=cmd, capture_output=True, text=True, timeout=10)
-            chk = subprocess.run(
-                ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
-                 "-a", KEYCHAIN_ACCOUNT, "-w"],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
-            if chk.returncode == 0 and chk.stdout.rstrip("\n") == pw:
-                try:
-                    os.remove(PASSWORD_FILE)
-                except Exception:
-                    pass
-                warn("migrated %s into the login keychain and removed the file" % PASSWORD_FILE)
-        except Exception:
-            pass
-        return pw
-    fail("no remote login password (keychain item %s / %s or %s)" % (
-        KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, PASSWORD_FILE))
+    fail("cannot read a single-line remote login password from the client keychain")
 
 
 def rewrite_cwd(obj, local, remote):
@@ -233,41 +246,50 @@ def rewrite_cwd(obj, local, remote):
     return obj
 
 
-CLAUDE_UNLOCK_LINES = r'''IFS= read -r pw
-pw_esc=$(printf "%s" "$pw" | sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g")
-printf 'unlock-keychain -p "%s" "%s"\n' "$pw_esc" "$HOME/Library/Keychains/login.keychain-db" | /usr/bin/security -i >/dev/null 2>&1
-/usr/bin/security find-generic-password -s "Claude Code-credentials" -w >/dev/null 2>&1 || echo "ssh_agent_proxy: keychain unlock failed on remote host" >&2
+CLAUDE_UNLOCK_LINES = r'''set +x
+IFS= read -r pw_esc || exit 1
+keychain_esc=$(printf "%s" "$HOME/Library/Keychains/login.keychain-db" | /usr/bin/sed 's/[\\"]/\\&/g')
+printf 'unlock-keychain -p "%s" "%s"\n' "$pw_esc" "$keychain_esc" | /usr/bin/security -i >/dev/null 2>&1
+unset pw_esc
+/usr/bin/security find-generic-password -s "Claude Code-credentials" -w >/dev/null 2>&1 || {
+    echo "ssh_agent_proxy: keychain unlock failed on remote host" >&2; exit 1;
+}
 '''
 
 
 def build_remote_script(mode, remote_cwd, args):
-    quoted = " ".join(shlex.quote(a) for a in args)
-    cd = 'cd %s 2>/dev/null || cd "$HOME"' % shlex.quote(remote_cwd)
-    run_bg = (
-        '{cmd} {args} &\n'
-        'apid=$!\n'
-        "trap 'kill -TERM \"$apid\" 2>/dev/null; wait \"$apid\" 2>/dev/null; exit 143' HUP TERM INT\n"
-        'wait "$apid"\n'
+    cd = (
+        'target=%s\n' % shlex.quote(remote_cwd) +
+        'home=$(CDPATH= cd -P -- "$HOME" 2>/dev/null && pwd -P) &&\n'
+        'CDPATH= cd -P -- "$target" 2>/dev/null &&\n'
+        '[ "$(pwd -P)" = "$target" ] && [ "$target" != "$home" ] && [ "$target" != / ] || {\n'
+        '    echo "ssh_agent_proxy: remote project directory is unavailable" >&2; exit 1;\n'
+        '}\n'
     )
     if mode == "claude":
-        model_line = ""
-        if CLAUDE_MODEL:
-            model_line = 'export ANTHROPIC_MODEL=%s\n' % shlex.quote(CLAUDE_MODEL)
-        return (
+        executable = remote_path(CLAUDE_ACP_BIN)
+        setup = (
             CLAUDE_UNLOCK_LINES +
-            'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n'
-            'export CLAUDE_CODE_EXECUTABLE=%s\n' % shlex.quote(remote_path(CLAUDE_BIN)) +
-            model_line +
-            cd + "\n" +
-            run_bg.format(cmd=shlex.quote(remote_path(CLAUDE_ACP_BIN)), args=quoted)
+            'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n'
+            'export CLAUDE_CODE_EXECUTABLE=%s\n' % shlex.quote(remote_path(CLAUDE_BIN))
         )
-    if mode == "codex":
-        return (
-            'export PATH="/usr/bin:/bin:/usr/sbin:/sbin"\n'
-            + cd + "\n" +
-            run_bg.format(cmd=shlex.quote(remote_path(CODEX_BIN)), args=quoted)
-        )
-    fail("unknown mode: " + mode)
+        if CLAUDE_MODEL:
+            setup += 'export ANTHROPIC_MODEL=%s\n' % shlex.quote(CLAUDE_MODEL)
+    elif mode == "codex":
+        executable = remote_path(CODEX_BIN)
+        setup = 'export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"\n'
+    else:
+        fail("unknown mode: " + mode)
+    if not executable or executable.startswith("-"):
+        fail("invalid remote agent executable")
+
+    return (
+        cd + setup +
+        '[ . -ef "$target" ] && [ -x . ] || {\n'
+        '    echo "ssh_agent_proxy: remote project directory is unavailable" >&2; exit 1;\n'
+        '}\n'
+        "exec " + " ".join(shlex.quote(a) for a in [executable] + args)
+    )
 
 
 def main():
@@ -276,67 +298,46 @@ def main():
     mode = sys.argv[1]
     args = sys.argv[2:]
 
-    local_cwd = os.getcwd()
+    try:
+        local_cwd = os.path.realpath(os.getcwd())
+    except OSError:
+        fail("cannot determine the local project directory")
+    if not valid_path(local_cwd) or local_cwd in ("/", os.path.realpath(os.path.expanduser("~"))):
+        fail("start the proxy from a local project directory")
+    ssh = ssh_command()
     write_lock = threading.Lock()
     id_lock = threading.Lock()
-    send_lock = threading.Lock()
-    pending_lock = threading.Lock()
     swallow_ids = set()
-    pending = []
     ready = threading.Event()
-    cwd_ready = threading.Event()
-    state = {"proc": None, "remote_cwd": None}
+    state = {"proc": None}
 
     def write_client(data):
         with write_lock:
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
 
-    def forward(data):
-        with pending_lock:
-            if not ready.is_set():
-                pending.append(data)
-                return
-        with send_lock:
-            proc = state["proc"]
-            if proc is None:
-                return
-            try:
-                proc.stdin.write(data)
-                proc.stdin.flush()
-            except Exception:
-                pass
-
     def prepare():
-        resolve_remote()
-        remote_cwd = pick_remote_cwd(local_cwd)
+        resolve_remote(ssh)
+        remote_cwd = pick_remote_cwd(local_cwd, ssh)
         if remote_cwd is None:
-            warn("cannot reach %s to resolve cwd" % HOST)
-            os._exit(1)
+            fail("no accessible remote project directory for %s on %s" % (local_cwd, HOST))
         if remote_cwd != local_cwd:
-            if remote_cwd == REMOTE_SCRATCH:
-                warn("no matching dir on %s; using scratch cwd %s (local %s)" % (
-                    HOST, remote_cwd, local_cwd))
-            else:
-                warn("cwd %s -> %s on %s" % (local_cwd, remote_cwd, HOST))
+            warn("cwd %s -> %s on %s" % (local_cwd, remote_cwd, HOST))
         state["remote_cwd"] = remote_cwd
-        cwd_ready.set()
         remote_script = build_remote_script(mode, remote_cwd, args)
-        dbg("cwd %s -> %s" % (local_cwd, remote_cwd))
         pw = read_keychain_password() if mode == "claude" else None
-        proc = subprocess.Popen(
-            ["ssh"] + SSH_OPTS + [HOST, remote_script],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            proc = subprocess.Popen(ssh + [remote_script], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        except OSError:
+            fail("cannot start ssh")
         state["proc"] = proc
         dbg("ssh spawned pid=%s" % proc.pid)
         if pw is not None:
             try:
                 proc.stdin.write((pw + "\n").encode())
                 proc.stdin.flush()
-                dbg("pw sent")
             except BrokenPipeError:
-                warn("ssh channel closed before auth")
-                os._exit(1)
+                fail("ssh channel closed before auth")
 
         def pump_out():
             try:
@@ -354,7 +355,7 @@ def main():
                                     swallow_ids.discard(out_msg.get("id"))
                             if swallowed:
                                 if out_msg.get("error") is not None:
-                                    warn("adapter initialize error: %s" % json.dumps(out_msg["error"])[:400])
+                                    warn("adapter rejected initialize")
                                 else:
                                     res = out_msg.get("result") or {}
                                     if res.get("protocolVersion") != CLAUDE_INIT_RESULT["protocolVersion"]:
@@ -375,23 +376,12 @@ def main():
                 warn("ssh exited rc=%s" % rc)
             # The client-facing loop blocks on stdin.readline(); exit promptly
             # so a dead ssh is never masked behind the synthetic initialize.
-            os._exit(rc if rc >= 0 else 1)
+            os._exit(rc if rc >= 0 else 128 - rc)
 
-        threading.Thread(target=pump_out, daemon=True).start()
-
-        with send_lock:
-            with pending_lock:
-                ready.set()
-                items = pending[:]
-                pending.clear()
-            for data in items:
-                try:
-                    proc.stdin.write(data)
-                    proc.stdin.flush()
-                except Exception:
-                    break
-
-    threading.Thread(target=prepare, daemon=True).start()
+        pump = threading.Thread(target=pump_out, daemon=True)
+        state["pump"] = pump
+        pump.start()
+        ready.set()
 
     def on_term(signum, frame):
         proc = state.get("proc")
@@ -408,6 +398,7 @@ def main():
         except Exception:
             pass
 
+    threading.Thread(target=prepare, daemon=True).start()
     try:
         while True:
             raw = sys.stdin.buffer.readline()
@@ -418,6 +409,19 @@ def main():
                 msg = json.loads(raw.decode("utf-8"))
             except Exception:
                 msg = None
+            params = msg.get("params") if isinstance(msg, dict) else None
+            cwd = params.get("cwd") if isinstance(params, dict) else None
+            if cwd is not None and (not isinstance(cwd, str) or not cwd
+                                    or "\0" in cwd or os.path.realpath(cwd) != local_cwd):
+                if msg.get("id") is not None:
+                    error = {"jsonrpc": "2.0", "id": msg["id"], "error": {
+                        "code": -32602,
+                        "message": "cwd must match the proxy's local project directory",
+                    }}
+                    write_client((json.dumps(error) + "\n").encode())
+                else:
+                    warn("ignoring notification with a different project directory")
+                continue
             is_init = mode == "claude" and isinstance(msg, dict) and \
                 msg.get("method") == "initialize" and msg.get("id") is not None
             if is_init:
@@ -430,13 +434,11 @@ def main():
                 }
                 write_client((json.dumps(synthetic, separators=(",", ":")) + "\n").encode())
                 dbg("answered initialize locally")
-            if not is_init:
-                # cwd rewrite / session-new options need the resolved remote cwd
-                cwd_ready.wait(9.0)
-            remote_cwd = state.get("remote_cwd")
-            try:
-                if msg is not None and remote_cwd:
-                    msg = rewrite_cwd(msg, local_cwd, remote_cwd)
+            # Even initialize can carry a cwd. Never send the original local
+            # path because SSH setup took longer than an assumed deadline.
+            ready.wait()
+            if msg is not None:
+                msg = rewrite_cwd(msg, local_cwd, state["remote_cwd"])
                 if mode == "claude" and isinstance(msg, dict) and msg.get("method") == "session/new":
                     params = msg.setdefault("params", {})
                     meta = params.setdefault("_meta", {})
@@ -451,31 +453,23 @@ def main():
                         for rule in CLAUDE_DENY_RULES:
                             if rule not in deny:
                                 deny.append(rule)
-                if msg is not None:
-                    data = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
-                else:
-                    data = raw if raw.endswith(b"\n") else raw + b"\n"
-            except Exception:
+                data = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+            else:
                 data = raw if raw.endswith(b"\n") else raw + b"\n"
-            forward(data)
+            proc = state["proc"]
+            proc.stdin.write(data)
+            proc.stdin.flush()
     except BrokenPipeError:
         pass
     except Exception as exc:
-        sys.stderr.write("ssh_agent_proxy: stdin pump: %s\n" % exc)
+        fail("cannot process client input (%s)" % type(exc).__name__)
 
-    if ready.wait(READY_TIMEOUT):
-        with send_lock:
-            proc = state["proc"]
-            if proc is not None:
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-    proc = state.get("proc")
-    if proc is None:
-        sys.exit(1)
-    rc = proc.wait()
-    sys.exit(rc if rc >= 0 else 1)
+    ready.wait()
+    try:
+        state["proc"].stdin.close()
+    except BrokenPipeError:
+        pass
+    state["pump"].join()
 
 
 if __name__ == "__main__":

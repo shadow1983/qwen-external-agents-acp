@@ -1,6 +1,16 @@
 #!/bin/sh
 # OpenAI Codex bridge wrapper (sources optional env config)
-set -a
-. "$HOME/.qwen/bin/agent_proxy.env" 2>/dev/null || true
-set +a
+config="$HOME/.qwen/bin/agent_proxy.env"
+if [ -L "$config" ]; then
+    printf '%s\n' "Refusing to source symlink $config" >&2
+    exit 1
+elif [ -e "$config" ]; then
+    if [ ! -f "$config" ] || [ ! -r "$config" ]; then
+        printf '%s\n' "Cannot read $config" >&2
+        exit 1
+    fi
+    set -a
+    . "$config" || exit $?
+    set +a
+fi
 exec /usr/bin/env python3 "$HOME/.qwen/bin/ssh_agent_proxy.py" codex "$@"

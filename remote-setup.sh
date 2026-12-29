@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Run ON the remote Mac that hosts Claude Code / Codex. Idempotent; prints a
-# checklist and installs the claude-agent-acp adapter when npm is available.
-# No sudo automation: Remote Login must be enabled by hand.
+# Run on the remote Mac that hosts Claude Code and Codex to check readiness.
 set -u
 
 say() { printf '%s\n' "$*"; }
@@ -10,9 +8,6 @@ warn() { printf 'warn     %s\n' "$*"; }
 
 say "== remote agent host check =="
 say "macOS $(sw_vers -productVersion) on $(uname -m)"
-
-SCRATCH="/tmp/qwen-agent-cwd"
-mkdir -p "$SCRATCH" 2>/dev/null && ok "scratch dir $SCRATCH" || warn "cannot create $SCRATCH"
 
 # --- Claude Code + ACP adapter ---
 CLAUDE_BIN="${QWEN_AGENT_CLAUDE_BIN:-$HOME/.local/bin/claude}"
@@ -28,15 +23,12 @@ fi
 say "note     Claude Code credentials live in the login keychain; over SSH the client proxy unlocks it"
 
 ACP_BIN="${QWEN_AGENT_CLAUDE_ACP_BIN:-/opt/homebrew/bin/claude-agent-acp}"
-if [ -x "$ACP_BIN" ] || command -v claude-agent-acp >/dev/null 2>&1; then
-  ok "claude-agent-acp: ${ACP_BIN} $(command -v claude-agent-acp >/dev/null 2>&1 && command -v claude-agent-acp || true)"
+if [ -x "$ACP_BIN" ]; then
+  ok "claude-agent-acp at $ACP_BIN"
+elif command -v claude-agent-acp >/dev/null 2>&1; then
+  ok "claude-agent-acp on PATH: $(command -v claude-agent-acp) (set QWEN_AGENT_CLAUDE_ACP_BIN on the client)"
 else
-  if command -v npm >/dev/null 2>&1; then
-    say "install  npm install -g claude-agent-acp"
-    npm install -g claude-agent-acp && ok "claude-agent-acp installed" || warn "npm install failed"
-  else
-    warn "claude-agent-acp missing and npm not found (install Node.js, then: npm install -g claude-agent-acp)"
-  fi
+  warn "claude-agent-acp missing (install it and set QWEN_AGENT_CLAUDE_ACP_BIN on the client)"
 fi
 
 # --- Codex CLI ---
@@ -55,17 +47,11 @@ else
 fi
 
 # --- SSH access ---
-REMOTE_LOGIN="$(sudo -n systemsetup -getremotelogin 2>/dev/null || true)"
-if [ -n "$REMOTE_LOGIN" ]; then
-  say "$REMOTE_LOGIN"
-else
-  say "note     ensure Remote Login (SSH) is enabled: System Settings > General > Sharing,"
-  say "         or: sudo systemsetup -setremotelogin on"
-fi
+say "note     check Remote Login in System Settings > General > Sharing"
 say ""
 say "Checklist:"
 say "  [ ] ssh key from the client is in ~/.ssh/authorized_keys (BatchMode login works)"
 say "  [ ] Claude Code logged in in the GUI session on this Mac"
 say "  [ ] claude-agent-acp available at the configured path"
 say "  [ ] codex logged in (~/.codex/auth.json) and model set in ~/.codex/config.toml"
-say "  [ ] $SCRATCH exists"
+say "  [ ] The mapped project directory exists and is accessible to the SSH user"

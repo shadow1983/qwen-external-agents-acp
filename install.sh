@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Install the Qwen Code external-agent ACP bridge on this Mac (client side).
 # Idempotent: identical files skip; differing files are backed up as
-# <dst>.pre-deploy-<stamp>. No secrets are installed; ~/.qwen/bin/agent_proxy.env
+# <dst>.pre-deploy-<stamp>.*. No secrets are installed; ~/.qwen/bin/agent_proxy.env
 # is created from the example and must be edited by the user.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 QWEN_HOME="$HOME/.qwen"
+ENV_FILE="$QWEN_HOME/bin/agent_proxy.env"
 STAMP="$(date +%Y%m%dT%H%M%S)"
-WITH_BUILTINS=1
 
 for arg in "$@"; do
   case "$arg" in
-    --no-builtin-links) WITH_BUILTINS=0 ;;
+    --no-builtin-links) ;; # Accepted for compatibility with earlier installers.
     -h|--help)
       echo "usage: install.sh [--no-builtin-links]"
       exit 0
@@ -26,21 +26,42 @@ done
 
 command -v python3 >/dev/null 2>&1 || { echo "error: python3 is required" >&2; exit 1; }
 
+for dir in "$QWEN_HOME" "$QWEN_HOME/bin" "$QWEN_HOME/agents"; do
+  if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+    echo "error: preserving existing path $dir. An install directory is required." >&2
+    exit 1
+  fi
+done
+
+for dest in bin/agent_proxy.env bin/ssh_agent_proxy.py bin/claude-fable-acp bin/codex-astra agents/claude-fable.md agents/codex-astra.md; do
+  dst="$QWEN_HOME/$dest"
+  if [ -L "$dst" ]; then
+    echo "error: preserving existing symlink $dst. A regular file is required." >&2
+    exit 1
+  elif [ -e "$dst" ] && [ ! -f "$dst" ]; then
+    echo "error: preserving existing path $dst. A regular file is required." >&2
+    exit 1
+  fi
+done
+
+mkdir -p "$QWEN_HOME/bin" "$QWEN_HOME/agents"
+
 install_file() {
-  local src="$1" dst="$2" mode="${3:-644}"
-  mkdir -p "$(dirname "$dst")"
-  if [ -L "$dst" ]; then rm -f "$dst"; fi
+  local src="$1" dst="$2" mode="$3" backup staged
   if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
-    chmod "$mode" "$dst"
-    echo "skip     $dst"
-    return 0
+    if [ "$mode" != 755 ] || [ -x "$dst" ]; then
+      echo "skip     $dst"
+      return 0
+    fi
+  elif [ -e "$dst" ]; then
+    backup="$(mktemp "$dst.pre-deploy-$STAMP.XXXXXX")"
+    cp -p "$dst" "$backup"
+    echo "backup   $backup"
   fi
-  if [ -e "$dst" ]; then
-    cp -p "$dst" "$dst.pre-deploy-$STAMP"
-    echo "backup   $dst.pre-deploy-$STAMP"
-  fi
-  cp "$src" "$dst"
-  chmod "$mode" "$dst"
+  staged="$(mktemp "$dst.install.XXXXXX")"
+  cp "$src" "$staged"
+  chmod "$mode" "$staged"
+  mv -f "$staged" "$dst"
   echo "install  $dst"
 }
 
@@ -62,53 +83,21 @@ PY
   rm -f "$tmp"
 done
 
-ENV_FILE="$QWEN_HOME/bin/agent_proxy.env"
-if [ ! -e "$ENV_FILE" ]; then
-  cp "$REPO/config/agent_proxy.env.example" "$ENV_FILE"
-  chmod 600 "$ENV_FILE"
+if [ ! -e "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
+  (umask 077; set -C; cat "$REPO/config/agent_proxy.env.example" > "$ENV_FILE")
   echo "install  $ENV_FILE (edit before first use)"
 else
   echo "keep     $ENV_FILE"
 fi
 
-link_builtin() {
-  local target="$1" dst="$2"
-  if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$target" ]; then
-    echo "skip     $dst"
-    return 0
-  fi
-  if [ -e "$dst" ] || [ -L "$dst" ]; then
-    if [ ! -e "${dst}-local" ] && [ ! -L "${dst}-local" ]; then
-      mv "$dst" "${dst}-local"
-      echo "backup   ${dst}-local"
-    else
-      rm -f "$dst"
-    fi
-  fi
-  if ln -sf "$target" "$dst" 2>/dev/null; then
-    echo "link     $dst -> $target"
-  else
-    echo "cannot write $dst; run: sudo ln -sf '$target' '$dst'"
-  fi
-}
-
-if [ "$WITH_BUILTINS" = "1" ]; then
-  # Route Qwen's built-in claude-code / codex subagent types through the bridge.
-  link_builtin "$QWEN_HOME/bin/claude-fable-acp" "/usr/local/bin/claude-agent-acp"
-  link_builtin "$QWEN_HOME/bin/codex-astra" "/usr/local/bin/codex"
-fi
-
 cat <<EOF
 
-Next steps:
+Next steps
 1. Edit $ENV_FILE (set QWEN_AGENT_SSH_HOST to your ssh alias; see README.md).
-2. Make sure passwordless ssh to that host works:
-     ssh -o BatchMode=yes <host> true
-3. Store the remote Mac's login password in this Mac's keychain (interactive
-   prompt, not in shell history):
-     security add-generic-password -U -a "<remote-user>" -s "<keychain-service>" -w
-   (the service/account must match QWEN_AGENT_KEYCHAIN_SERVICE / _ACCOUNT or
-   use the 0600 password-file fallback from the env file).
+2. Verify and trust the remote host key in OpenSSH, then confirm BatchMode login.
+3. For Claude, use Keychain Access to add the remote Mac login password to this
+   Mac's login keychain. Match the item name and account to the configured
+   QWEN_AGENT_KEYCHAIN_SERVICE and QWEN_AGENT_KEYCHAIN_ACCOUNT.
 4. On the remote Mac, run remote-setup.sh (copy it over and execute it).
 5. Test from Qwen Code by delegating to the claude-fable / codex-astra agents.
 EOF
