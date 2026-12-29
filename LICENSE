@@ -1,4 +1,4 @@
-MIT License
+MIT License with Attribution Requirement
 
 Copyright (c) 2026 shadow1983 (vroves.com) <yuri.bulava@gmail.com>
 
@@ -9,14 +9,20 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Copyright Notice. The above copyright notice and this permission notice
+   shall be included in all copies or substantial portions of the Software.
 
-Any person who uses, distributes, or modifies the Software or any derivative
-work must credit the copyright holder by retaining this copyright notice,
-including the name "shadow1983", "vroves.com" and the contact address
-"yuri.bulava@gmail.com", in all copies, derivative works, and accompanying
-documentation.
+2. Attribution. Any use, distribution, or modification of the Software or of
+   any derivative work must credit the copyright holder by displaying the
+   following attribution notice, including the name "shadow1983", the site
+   "vroves.com" and the contact address "yuri.bulava@gmail.com":
+
+     Based on software by shadow1983 (vroves.com) <yuri.bulava@gmail.com>
+
+   The attribution notice must be retained in all copies, in all derivative
+   works (including modified source code and binaries), and in the
+   accompanying documentation. In a graphical user interface, an "About" or
+   credits section satisfies this requirement.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
