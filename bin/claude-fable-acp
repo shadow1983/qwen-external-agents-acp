@@ -1,0 +1,6 @@
+#!/bin/sh
+# Claude Code ACP bridge wrapper (sources optional env config)
+set -a
+. "$HOME/.qwen/bin/agent_proxy.env" 2>/dev/null || true
+set +a
+exec /usr/bin/env python3 "$HOME/.qwen/bin/ssh_agent_proxy.py" claude "$@"
